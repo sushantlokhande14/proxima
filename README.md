@@ -1,54 +1,33 @@
 # proxima
 
-**A bandwidth-first HNSW: approximate nearest-neighbor search from scratch in modern C++17 — integer-domain graph traversal with exact float re-ranking, and cache-aware graph layout.**
+A vector search engine I wrote from scratch in C++17. It's an HNSW index, the same approximate-nearest-neighbor structure that sits inside most vector databases, built around one idea: at any real scale, the search spends its time waiting on memory, not doing math.
 
-Most ANN libraries treat HNSW search as a compute problem. At realistic scale it isn't — it's a
-**memory bandwidth** problem. Every hop in the graph drags an entire float32 vector (512 bytes at
-d=128) through the cache hierarchy to compute one distance, and the access pattern is a random
-walk. proxima is an HNSW implementation built around that observation, and it attacks
-bytes-per-hop on two independent axes:
+Here's the reasoning. Every step of an HNSW search reads a full vector to compute one distance. At 128 dimensions that's 512 bytes, pulled from a random spot in RAM, and a query does thousands of these. The multiply-add is cheap; the memory read is what costs. So proxima tries to move fewer bytes per step, in two ways:
 
-1. **SQ8 fast lane — traverse in int8, answer in float32.** The graph walk runs entirely on
-   int8-quantized vectors using AVX2 integer kernels (`vpmaddwd` multiply-accumulate — no
-   int→float conversion anywhere in the hot loop), cutting traversal bandwidth **4×**. The
-   candidate pool is then re-ranked with exact float32 distances, so **returned distances are
-   exact** and recall stays at float level. FAISS's `IndexHNSWSQ` also stores int8 codes — but it
-   decodes them back to float for every distance and returns quantized rankings, which caps its
-   recall permanently (see the benchmark: it plateaus while proxima-sq8 keeps climbing to 1.0).
-2. **Cache-aware relabeling (`index.reorder()`).** After build, nodes are renumbered in BFS order
-   from the entry point, so vectors that are traversed together sit together in memory. It's a
-   pure permutation — results are bit-identical — queries just miss cache less.
+1. It walks the graph using int8 copies of the vectors (a quarter the size) with AVX2 integer instructions, then recomputes the final shortlist in exact float32. A rough distance is good enough to decide which neighbor to step toward; you only need an exact distance to rank the handful of results you actually return. So the returned distances are exact and recall stays at the float level.
+2. `reorder()` renumbers the nodes so the ones visited together end up next to each other in memory. It doesn't change any results, it just lets queries hit cache more often.
 
-The rest of the implementation is the full Malkov & Yashunin
-[paper](https://arxiv.org/abs/1603.09320) (TPAMI 2018), implemented — not wrapped — and
-benchmarked honestly against [hnswlib](https://github.com/nmslib/hnswlib) and
-[FAISS](https://github.com/facebookresearch/faiss) on the same data, same parameters,
-single-threaded.
+The rest is the standard HNSW from the Malkov & Yashunin [paper](https://arxiv.org/abs/1603.09320) (TPAMI 2018), written out rather than wrapped, and measured against [hnswlib](https://github.com/nmslib/hnswlib) and [FAISS](https://github.com/facebookresearch/faiss) on the same data and settings.
 
-> **New to vector search?** [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md) explains everything
-> from zero — what embeddings are, how HNSW works, what proxima adds, and how to read the
-> benchmark — with diagrams.
+> New to this? [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md) walks through the whole thing from scratch, with diagrams: what embeddings are, how HNSW works, and what proxima adds on top.
 
 ```python
 import numpy as np, proxima
 
 index = proxima.Index(dim=128, space="l2", M=16, ef_construction=200)
 index.add(np.random.rand(100_000, 128).astype(np.float32))
-index.reorder()                                  # cache-aware layout, results unchanged
+index.reorder()                      # optional: faster queries, same results
 
 labels, distances = index.search(queries, k=10, ef=80, mode="sq8")
-# int8 traversal + exact float32 re-rank: distances are exact
 
-index.save("vectors.idx"); index = proxima.load("vectors.idx")
+index.save("vectors.idx")
+index = proxima.load("vectors.idx")
 ```
 
 ## Benchmarks
 
 <!-- BENCH:START -->
-**Setup:** 100,000 × 128d float32 (clustered Gaussian mixture), 1,000 held-out in-distribution
-queries, exact brute-force ground truth, k=10, M=16, efConstruction=200. Build **and** search
-single-threaded for all libraries. Intel Core Ultra 9 185H, MSVC 19.42 `/O2 /arch:AVX2`,
-Windows 11. Reproduce with `python bench/bench.py`.
+100,000 vectors of 128 dimensions, 1,000 queries, k=10, M=16, efConstruction=200. Build and search are both single-threaded for every library, and ground truth is exact brute force. Run on an Intel Core Ultra 9 185H, built with MSVC 19.42 `/O2 /arch:AVX2` on Windows 11. `python bench/bench.py` reproduces it.
 
 ![recall@10 vs QPS](bench/results/recall_qps.png)
 
@@ -60,55 +39,33 @@ Windows 11. Reproduce with `python bench/bench.py`.
 | FAISS HNSWFlat | 16.7 | 0.856 / 19,185 | 0.992 / 7,444 | 0.999 / 4,823 | 1.000 / 1,633 | 0.9996 |
 | FAISS HNSWSQ (int8, no re-rank) | 36.1 | 0.796 / 9,383 | 0.899 / 4,381 | 0.902 / 3,156 | 0.902 / 1,335 | **0.9017** |
 
-cell = recall@10 / queries-per-second · full sweep in [bench/results/results.md](bench/results/results.md)
+Each cell is recall@10 / queries-per-second. Full sweep in [bench/results/results.md](bench/results/results.md).
 
-**What the numbers say:**
+A few things to read out of this:
 
-- **At every recall target above 0.95, the SQ8 fast lane is the fastest index on the board** —
-  1.67× proxima's own float path, 1.8× hnswlib, and 2.5× FAISS HNSWFlat at ≈0.999 recall.
-  The gap is the bandwidth thesis made visible: at 100K×128d the float vectors (51 MB) spill the
-  24 MB L3, the int8 codes (12.8 MB) mostly don't.
-- **The re-rank is what separates "quantized index" from "quantized traversal."** FAISS HNSWSQ
-  uses the same 8 bits per dimension but ranks by decoded distances: its recall flatlines at
-  0.9017 and no ef budget recovers it. proxima-sq8 walks on the same-sized codes but answers in
-  float32 — same 0.9996 ceiling as the float indexes, with exact returned distances.
-- **Where float still wins (honesty corner):** below ~0.9 recall (ef≈10) the sq8 pool is too small
-  for the re-rank to repair quantization noise — take the float path there. These are also numbers
-  from one synthetic distribution on one machine; SIFT1M/GIST runs are the next step, and at 1M+
-  vectors the bandwidth gap should widen, not shrink.
+- Above about 0.95 recall, the int8 path is the fastest index here: roughly 1.8× hnswlib and 2.5× FAISS HNSWFlat at 0.999 recall. The reason is the cache. At this size the float vectors are 51 MB and don't fit the 24 MB L3; the int8 codes are 12.8 MB and mostly do.
+- The re-rank is the part that matters. FAISS HNSWSQ uses the same 8-bit codes but ranks results straight from them, and its recall stops at 0.902 no matter how long you let it search. proxima walks on the same codes but ranks the final shortlist in float32, so it reaches 0.9996, the same as the float indexes.
+- Below ~0.9 recall (ef around 10) the shortlist is too short for the re-rank to fix much, so the plain float path is better there. And this is one synthetic dataset on one laptop. SIFT1M and a 1M-vector run are the obvious next checks, and at that size the cache gap should get wider, not smaller.
 <!-- BENCH:END -->
 
-## What's implemented
+## What's in here
 
-- **The full HNSW algorithm** — probabilistic layer assignment (`level ~ floor(-ln(U) · 1/ln(M))`),
-  greedy descent through upper layers, beam search (Algorithm 2) with the candidate/result
-  two-heap scheme, and the **diversity-preserving neighbor-selection heuristic** (Algorithm 4),
-  including back-link shrinking when a node's neighborhood overflows.
-- **One traversal, two engines** — the beam search is templated on a distance functor, so the
-  float32 path and the int8 path share one verified implementation. The int8 kernels widen to
-  int16 and multiply-accumulate with `vpmaddwd`, two independent accumulators to hide latency.
-- **A single global quantization scale** — codes share one symmetric scale, so raw integer
-  distances order identically to the quantized metric: traversal needs no per-dimension
-  rescaling, and the kernel stays branch-free integer math end to end.
-- **AVX2 + FMA float kernels** — two 8-lane accumulators, scalar fallback selected at compile time.
-  L2, inner product, and cosine spaces.
-- **Cache-conscious layout** — layer-0 adjacency lives in one flat `uint32` array
-  (`[count, n0, n1, ...]` cells, fixed stride). Upper layers are sparse (~1/M of nodes per level)
-  and live in per-node blocks. `reorder()` relabels the whole structure in BFS order.
-- **O(1)-reset visited tracking** — epoch-tagged visited buffers, recycled through a pool so
-  concurrent queries never share state and nothing is memset between queries.
-- **Binary serialization** — versioned single-file format; load round-trips to bit-identical
-  search results (including after `reorder()`).
-- **pybind11 bindings** — zero-copy numpy input, GIL released during build and search,
-  multi-threaded batch queries.
+- The full HNSW algorithm: random layer assignment (`level = floor(-ln(U) / ln(M))`), greedy descent through the upper layers, beam search, and the neighbor-selection heuristic from the paper that keeps long-range links instead of only the nearest ones. Neighbor lists get trimmed with the same rule when a node fills up.
+- One beam search, templated on the distance function, so the float and int8 paths run the exact same code.
+- int8 kernels that widen to int16 and accumulate with `vpmaddwd`, using two accumulators to keep the pipeline busy. The codes share one global scale, so integer distances sort the same as real distances and the inner loop stays plain integer math.
+- AVX2 + FMA float kernels (L2, inner product, cosine) with a scalar fallback when AVX2 isn't compiled in.
+- Layer-0 links live in one flat `uint32` array with a fixed stride rather than per-node allocations, so a node's neighbors are one offset away. Upper layers are sparse and kept in per-node blocks. `reorder()` rewrites the whole thing in BFS order.
+- Visited tracking uses an epoch counter, so resetting it between queries is O(1) instead of clearing an array. Buffers come from a small pool so threaded queries don't collide.
+- Binary save/load with a version header. A loaded index gives identical results, with or without a prior `reorder()`.
+- pybind11 bindings: NumPy in and out, the GIL released during build and search, and threaded batch queries.
 
 ## Build
 
-Requires a C++17 compiler (MSVC, GCC, or Clang) and Python ≥ 3.9.
+Needs a C++17 compiler (MSVC, GCC, or Clang) and Python 3.9+.
 
 ```bash
 pip install .                      # builds the extension via scikit-build-core + CMake
-python -m pytest tests/           # Python test suite
+python -m pytest tests/           # Python tests
 python bench/bench.py             # recall/QPS sweep vs hnswlib + FAISS (pip install .[bench])
 ```
 
@@ -119,39 +76,23 @@ cmake -B build -DPROXIMA_BUILD_TESTS=ON -DPROXIMA_BUILD_PYTHON=OFF
 cmake --build build --config Release && ctest --test-dir build -C Release
 ```
 
-## Design notes
+## A few design choices
 
-**Why re-rank instead of trusting the codes?** Quantization error is fine for *steering* the walk
-(the graph is robust to small distance perturbations) but fatal for the *final ranking* — once two
-true neighbors are separated by less than the quantization step, no amount of search effort can
-order them correctly from codes alone. That is visible in the benchmark as FAISS HNSWSQ's recall
-ceiling. Splitting the two roles — int8 for navigation, float32 for judgment — costs only `ef`
-extra float distances per query and removes the ceiling entirely.
+**Why re-rank instead of just trusting the codes.** A small distance error is fine while you're navigating, because the graph routes around it. It's not fine for the final ranking: once two real neighbors are closer to each other than the rounding step, the codes can't tell them apart, and searching longer won't recover it. That's exactly the wall FAISS HNSWSQ hits. Using int8 to navigate and float to rank costs about `ef` extra float distances per query and removes the wall.
 
-**Why a global scale (not per-dimension)?** With one shared scale, the integer distance between
-any two codes is a monotone function of the quantized metric, so the traversal can compare raw
-`int32` accumulator values directly. Per-dimension scales buy fidelity but force per-lane float
-rescaling in the kernel's inner loop — exactly the conversion cost the fast lane exists to avoid.
-The re-rank step absorbs the fidelity loss instead.
+**Why one global scale and not per-dimension.** With a shared scale, the integer distance between two codes lines up with the real distance, so traversal just compares `int32` sums. Per-dimension scales are more accurate but need a float rescale per dimension in the hot loop, which is the conversion cost the int8 path exists to avoid. The re-rank makes up the accuracy difference instead.
 
-**Why the selection heuristic matters.** Taking the M *nearest* candidates as neighbors clusters
-edges in one direction and disconnects regions; Algorithm 4 keeps a candidate only if it is closer
-to the query than to anything already selected, which preserves long-range "highway" edges. This
-single function is worth more recall than any ef tuning.
+**Why the neighbor heuristic is worth it.** Connecting each new node to its M nearest neighbors sounds right, but it clusters all the edges in one direction and breaks the graph into islands. The paper's heuristic keeps a candidate only if it's closer to the new node than to the neighbors already chosen, which leaves some long-range edges in place. It moved recall more than any amount of ef tuning did.
 
-**Single-writer model.** Inserts are single-threaded by design (no per-node locks yet); queries
-are read-only and safely run from many threads once writes stop.
+**Writes are single-threaded.** Inserts happen one at a time (no per-node locks yet). Queries are read-only and fine to run from several threads once you've stopped adding.
 
-## Honest limitations
+## Limitations
 
-- **SQ8 at very low ef is weaker** — with a tiny candidate pool there is little for the re-rank to
-  repair, so the float path wins below ~0.9 recall targets. The fast lane is built for the
-  high-recall regime.
-- No deletions or in-place updates (same as FAISS `IndexHNSWFlat`).
+- The int8 path is weaker at low ef, since a short shortlist gives the re-rank little to work with. Use the float path if you're targeting under ~0.9 recall.
+- No deletes or in-place updates (same as FAISS `IndexHNSWFlat`).
 - No concurrent inserts yet (hnswlib has them).
-- Global-scale SQ8 is outlier-sensitive; per-dimension affine codes + a fused re-rank are the
-  obvious next step.
-- Runtime SIMD dispatch not implemented — AVX2 is a compile-time choice.
+- The global int8 scale is sensitive to outliers. Per-dimension codes with a fused re-rank would be the next thing to try.
+- AVX2 is picked at compile time; there's no runtime CPU dispatch.
 
 ## License
 

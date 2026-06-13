@@ -1,21 +1,19 @@
-# How proxima works — a complete guide from zero
+# How proxima works
 
-This document assumes you know basic programming and nothing else. By the end you'll understand
-what vector search is, how the HNSW algorithm works, exactly what proxima implements, what its two
-original optimizations do, and how to read the benchmark. Grab a coffee — this is the whole story.
+This is the long version, written for someone who hasn't seen vector search before. By the end
+you should know what the problem is, how HNSW solves it, what proxima does differently, and how to
+read the benchmark.
 
 ---
 
-## Part 1: The problem
+## Part 1: the problem
 
-### 1.1 Computers compare numbers, not meaning
+### What a vector is
 
-How does Spotify find songs that *sound like* the one you're playing? How does ChatGPT-style
-retrieval find documents *about the same topic* as your question, even when they share no words?
-
-The trick used everywhere today: a machine-learning model (an *embedding model*) converts each
-item — a song, a sentence, a photo — into a list of numbers called a **vector** (also called an
-*embedding*). Typically 128 to 1,536 numbers per item.
+Say you want to find documents about the same topic as a question, even when they don't share any
+words. The trick almost everything uses now is to run each piece of text (or image, or song)
+through a machine-learning model that turns it into a list of numbers, called a vector or an
+embedding. Usually a few hundred to a couple thousand numbers.
 
 ```
 "How do I reset my password?"   →  [0.12, -0.83, 0.45, ..., 0.07]   (128 numbers)
@@ -23,54 +21,50 @@ item — a song, a sentence, a photo — into a list of numbers called a **vecto
 "Best pizza in San Jose"        →  [-0.91, 0.33, -0.24, ..., 0.66]  (128 numbers)
 ```
 
-The model is trained so that **similar meaning ⇒ nearby vectors**. The first two sentences above
-land close together; the pizza one lands far away.
+The model is trained so that things with similar meaning get similar numbers. The first two
+sentences land close together; the pizza one lands far away.
 
-### 1.2 "Close" means distance
+### "Close" means distance
 
-Treat each vector as a point in space (a 128-dimensional space — impossible to picture, but the
-math is the same as 2D). The standard measure is **Euclidean (L2) distance** — the straight-line
-distance, computed exactly like the Pythagorean theorem, just with 128 terms instead of 2:
+If you treat each vector as a point in space (128-dimensional space, which you can't picture, but
+the math is the same as in 2D), then "similar" becomes "nearby," and you can measure it. The usual
+measure is straight-line distance, the Pythagorean theorem with more terms:
 
 ```
 distance²(a, b) = (a₁-b₁)² + (a₂-b₂)² + ... + (a₁₂₈-b₁₂₈)²
 ```
 
-So the whole "find similar things" problem becomes geometry:
+So "find similar things" turns into geometry: given a query point, find the k points closest to
+it. That's called k-nearest-neighbor (k-NN) search, and it's the core of every vector database
+(Pinecone, Weaviate, pgvector), every RAG system, and most recommendation engines.
 
-> **Given a query point, find the k points in my collection closest to it.**
-> This is called **k-nearest-neighbor (k-NN) search**, and it is the engine inside every
-> vector database (Pinecone, Weaviate, pgvector, ...), every RAG system, and most
-> recommendation engines.
+### Why the obvious approach doesn't scale
 
-### 1.3 Why the obvious solution dies at scale
+You could just measure the query against every point and keep the closest k. That's correct, and
+it's what "brute force" means. The problem is the cost. A million vectors of 128 floats is half a
+gigabyte to read for a single query, plus 128 million multiplications. On one core that's tens of
+milliseconds per query. A service answering thousands of queries a second can't pay that.
 
-The obvious solution: compute the distance from the query to *every* point, keep the k smallest.
-This is **brute force**, and it's perfectly correct.
+### The trade
 
-The cost: for 1 million vectors of 128 floats, one query reads 1M × 512 bytes = **half a
-gigabyte** of memory and does 128 million multiplications. That's tens of milliseconds for *one*
-query on one core. A search service handling thousands of queries per second can't afford it.
+Approximate nearest neighbor (ANN) search gives up exactness for speed. Instead of always
+returning the true closest k, it returns them almost always. You measure how often with recall@k:
+if the true 10 nearest are A through J and you return 9 of them plus one near-miss, that's 0.9
+recall.
 
-### 1.4 The deal: trade a sliver of accuracy for 100× speed
-
-**Approximate nearest neighbor (ANN)** search returns the true neighbors *most* of the time.
-The accuracy measure is **recall@k**: if the true 10 nearest neighbors are {A..J} and we return 9
-of them plus one near-miss, recall@10 = 0.9.
-
-In practice, embeddings are themselves approximations of meaning, so recall 0.99 is
-indistinguishable from perfect for users — and ANN delivers it 100–1000× faster than brute force.
-HNSW is the most successful ANN algorithm, and it's what proxima implements.
+In practice the embeddings are already approximations of meaning, so 0.99 recall is
+indistinguishable from perfect to a user, and ANN gets there 100 to 1000 times faster than brute
+force. HNSW is the most widely used ANN method, and it's what proxima implements.
 
 ---
 
-## Part 2: The HNSW algorithm
+## Part 2: the HNSW algorithm
 
-### 2.1 Idea 1 — search by walking a graph
+### Searching by walking a graph
 
-Connect each point to a handful of its near neighbors, forming a graph. To search: start
-anywhere, look at your current node's neighbors, **hop to whichever neighbor is closest to the
-query**, repeat until no neighbor is closer than where you stand. This is **greedy search**.
+Connect each point to a few of its nearest neighbors so the whole set forms a graph. To search,
+start at some node, look at its neighbors, move to whichever one is closest to the query, and
+repeat until none of the neighbors is closer than where you already are. This is greedy search.
 
 ```mermaid
 graph LR
@@ -90,19 +84,19 @@ graph LR
     linkStyle 6 stroke:#e33,stroke-width:3px
 ```
 
-Each hop roughly halves the remaining distance, so you reach the neighborhood of the query in
-**O(log n)** hops instead of looking at all n points. Two problems remain:
+Each step roughly halves the distance you have left, so you reach the query's neighborhood in
+about O(log n) steps instead of scanning all n points. Two things still go wrong:
 
-1. **Long distances are slow to cross** if all edges are short — like crossing the US on
-   neighborhood streets.
-2. **Greedy gets stuck** in local minima: every neighbor is worse, but the true nearest neighbor
-   is two hops away.
+1. If every edge is short, crossing a long distance takes many steps. It's like driving across the
+   country on residential streets.
+2. Greedy search can get stuck. Every neighbor looks worse than where you are, but the real
+   nearest point is a couple of hops past them.
 
-### 2.2 Idea 2 — highways: the *Hierarchical* part
+### Layers, for the long jumps
 
-Fix problem 1 the way road networks do: build **layers of express routes**. This is exactly a
-*skip list* applied to a graph, and it's what the H in HNSW (Hierarchical Navigable Small World)
-means:
+The fix for slow long-distance travel is the one road networks use: add express layers on top.
+This is a skip list applied to a graph, and it's the "hierarchical" in HNSW (Hierarchical
+Navigable Small World).
 
 ```
 Layer 2:   o ─────────────────────── o                 ← 2 nodes, continent-scale hops
@@ -114,13 +108,13 @@ Layer 0:   o ─ o ─ o ─ o ─ o ─ o ─ o ─ o ─ o ─ o       ← ALL
                             every point lives here
 ```
 
-Every node exists on layer 0. A random ~1/M of nodes are *also* on layer 1, ~1/M² on layer 2, and
-so on (M ≈ 16). Which layer a new node reaches is a lottery drawn at insert time:
-`level = floor(-ln(uniform(0,1)) × 1/ln(M))` — like flipping a biased coin and counting how many
-times in a row it comes up heads.
+Every node is on layer 0. A random ~1/M of them are also on layer 1, ~1/M² on layer 2, and so on
+(M is around 16). A node's top layer is picked randomly when it's inserted, with the formula
+`level = floor(-ln(uniform(0,1)) / ln(M))`. That's like flipping a biased coin and counting how
+many times in a row it comes up heads, so higher layers get exponentially rarer.
 
-**Search descends like a GPS route planner:** take highways while far away, exit to smaller roads
-as you get close:
+Search starts at the top and works down, like a route planner that uses highways while you're far
+away and smaller roads as you get close.
 
 ```mermaid
 flowchart TD
@@ -131,38 +125,35 @@ flowchart TD
     E --> F["Return k nearest of the pool"]
 ```
 
-### 2.3 Idea 3 — a beam, not a single walker
+### A beam instead of one walker
 
-Fix problem 2 (getting stuck) on the bottom layer by widening the search from a single greedy
-walker to a **beam** of the best `ef` candidates found so far (ef = "exploration factor", say 100):
+The fix for getting stuck is to widen the bottom-layer search from a single walker to a group of
+the best `ef` candidates so far (ef is just a number you pick, say 100). You keep two sets:
+candidates you still want to expand, and the best ef you've found. You repeatedly take the closest
+unexpanded candidate, look at its neighbors, and add any that beat your current worst. You stop
+when the nearest thing left to explore is worse than the worst you're already keeping, because at
+that point it can't improve the answer.
 
-- Keep two collections: *candidates to expand* (closest first) and *best ef results so far*.
-- Repeatedly expand the closest unexpanded candidate: compute distances to its graph neighbors,
-  insert any that beat the current worst of the best-ef.
-- Stop when the closest remaining candidate is worse than the worst of the best-ef — the frontier
-  can no longer improve the answer.
+ef is the main quality knob. Bigger means less chance of getting stuck and higher recall, but more
+distance computations and slower queries. Every curve in the benchmark is one index run across a
+range of ef values.
 
-`ef` is **the** quality dial: bigger beam ⇒ harder to get stuck ⇒ higher recall, but more
-distance computations ⇒ slower. Every recall/QPS curve in the benchmark is one index swept
-across ef values.
+### Building the graph
 
-### 2.4 Building the graph (insert)
+To insert a point P:
 
-To insert a new point P:
+1. Pick its top layer randomly.
+2. Greedy-search from the top down to that layer, the same way a query does.
+3. On each layer from P's down to 0, run a beam search (with `ef_construction`, the build-time
+   version of ef, usually 200) to find good neighbors, pick up to M of them, and link P to those
+   both ways.
+4. If that pushes a neighbor over its link limit, trim its list with the same rule.
 
-1. **Draw its layer** in the lottery above.
-2. **Navigate** from the top down to P's layer with greedy search (as in a query).
-3. On each layer from P's layer down to 0: run a beam search with `ef_construction` (like ef, but
-   at build time — typically 200) to find good candidate neighbors, then **choose at most M of
-   them** and connect P to those (links go both ways).
-4. If a neighbor now has too many links, trim its list by the same selection rule.
-
-**The selection rule is the soul of HNSW.** You might expect "pick the M nearest candidates" —
-but that fails badly. If P sits at the edge of a dense cluster, its M nearest are all inside the
-same cluster, in the same direction; the graph fragments into cliques with no routes between
-regions, and greedy search can't navigate. The paper's *heuristic* (Algorithm 4) walks candidates
-nearest-first and keeps a candidate **only if it's closer to P than to every neighbor already
-kept** — i.e., only if no already-kept neighbor "covers" it:
+That rule is the important part. You'd think you should connect P to its M nearest candidates, but
+that fails. If P is on the edge of a dense cluster, its nearest neighbors are all inside that
+cluster, all in one direction, and the graph breaks into islands that greedy search can't move
+between. The paper's heuristic walks the candidates nearest-first and keeps one only if it's
+closer to P than to any neighbor already kept, which leaves some long-range links in place:
 
 ```
   pick nearest M:               heuristic (what proxima does):
@@ -174,34 +165,32 @@ kept** — i.e., only if no already-kept neighbor "covers" it:
                   island!            the graph stays navigable
 ```
 
-One under-appreciated fact (visible in our benchmark): this single function is worth more recall
-than any amount of ef tuning.
+In the benchmark this one function mattered more to recall than any ef tuning.
 
-### 2.5 The three knobs, summarized
+### The three knobs
 
-| knob | meaning | bigger ⇒ |
+| knob | meaning | bigger means |
 |---|---|---|
 | `M` (16) | max links per node per layer (2M on layer 0) | better connectivity, more memory, slower build |
 | `ef_construction` (200) | beam width while building | better graph quality, slower build |
-| `ef` (10–640) | beam width while querying | higher recall, lower QPS — the dial you sweep |
+| `ef` (10–640) | beam width while querying | higher recall, lower QPS; the dial you sweep |
 
-That's HNSW. Everything in Part 2 is implemented in
-[`include/proxima/hnsw.hpp`](../include/proxima/hnsw.hpp) — insert, the layer lottery, greedy
-descent, beam search, the selection heuristic, and save/load.
+That's HNSW. All of it is in [`include/proxima/hnsw.hpp`](../include/proxima/hnsw.hpp): insert,
+the random layers, greedy descent, beam search, the selection heuristic, and save/load.
 
 ---
 
-## Part 3: What makes proxima different
+## Part 3: what proxima does differently
 
-### 3.1 The thesis: the bottleneck is memory traffic, not math
+### The bottleneck is memory, not math
 
-Profile an HNSW query at realistic scale and a surprise appears: the CPU isn't busy multiplying —
-it's **waiting for memory**. Here's why.
+If you profile an HNSW query on a big index, the CPU mostly isn't multiplying. It's waiting for
+memory. Here's why.
 
-Every beam-search step visits a node and computes distances to its ~32 neighbors. Each distance
-needs the neighbor's full vector: at d=128, that's **512 bytes per neighbor**, and graph
-neighbors are scattered randomly through memory (the insertion order has nothing to do with graph
-adjacency). So each hop is a burst of random reads:
+Each beam step visits a node and computes distances to its ~32 neighbors. Every distance needs
+that neighbor's full vector, which is 512 bytes at 128 dimensions, and the neighbors are scattered
+randomly through memory because the order things were inserted has nothing to do with who's
+adjacent in the graph. So each step is a burst of random reads.
 
 ```
             CPU caches (fast)                       RAM (slow)
@@ -212,17 +201,15 @@ adjacency). So each hop is a burst of random reads:
    └──────────────────────────────┘
 ```
 
-51 MB of vectors cannot live in a 24 MB L3 cache, so a large fraction of those 512-byte reads
-stall on RAM at ~100 ns each — hundreds of times slower than the ~16 fused multiply-adds the
-read feeds. **The distance computation is free; the bytes are expensive.**
+51 MB of vectors doesn't fit in a 24 MB L3 cache, so a lot of those 512-byte reads miss and wait
+on RAM at around 100 ns each. That's hundreds of times slower than the ~16 multiply-adds the read
+feeds. The distance math is basically free; the bytes are what cost. So the goal is to move fewer
+bytes per step, and proxima does it two ways.
 
-proxima's design goal: **minimize bytes moved per hop**. Two independent attacks:
+### int8 traversal with a float re-rank
 
-### 3.2 Attack 1 — the SQ8 fast lane: walk in int8, judge in float32
-
-**Quantization:** squash every float (4 bytes) down to a single signed byte. Find the largest
-absolute value in the dataset, divide the number line into 255 steps, and round every value to
-its nearest step:
+Quantizing means squashing each float (4 bytes) down to one signed byte. Find the largest absolute
+value in the data, split the range into 255 steps, and round every number to the nearest step.
 
 ```
 floats:     -31.7 ............ 0 ............ +31.7      (4 bytes each)
@@ -232,23 +219,23 @@ codes:      -127 ─┴─ ... -1  0  +1 ... ─┴─ +127           (1 byte ea
 x  ≈  code × s        (the error per value is at most s/2)
 ```
 
-Now the whole dataset is 12.8 MB instead of 51 MB — it mostly *fits in L3*. Every hop moves 4×
-fewer bytes. Better yet, the distance arithmetic stays **entirely in integers**: the AVX2
-instruction `vpmaddwd` multiplies 16 int16 pairs and adds them in one go, never converting to
-float inside the hot loop ([`include/proxima/quant.hpp`](../include/proxima/quant.hpp)). And
-because every vector shares **one global scale**, integer distances sort in exactly the same
-order as quantized real distances — comparing raw integers is enough for navigation.
+Now the whole dataset is 12.8 MB instead of 51, so it mostly fits in cache, and every step moves a
+quarter the bytes. The distance math stays in integers too: the AVX2 instruction `vpmaddwd`
+multiplies 16 pairs and sums them in one go without ever converting to float
+([`include/proxima/quant.hpp`](../include/proxima/quant.hpp)). And because every vector shares one
+scale, the integer distances sort in the same order as the real ones, so plain integer
+comparisons are enough to navigate.
 
-**But quantized distances are slightly wrong** (rounding error), and here's the key insight —
-the two jobs a distance does in HNSW have *completely different* error tolerance:
+The catch is that quantized distances are slightly off. But the two jobs a distance does in HNSW
+have very different tolerances:
 
-- **Steering** the walk ("which neighbor looks closest-ish?") — very tolerant. A small error
-  occasionally swaps two similar candidates; the beam absorbs it and the walk still arrives.
-- **Judging** the final answer ("is A or B the true 7th-nearest?") — zero tolerance. Once two
-  true neighbors differ by less than the rounding error, codes *cannot* order them, and no
-  amount of extra searching fixes it.
+- Picking which neighbor to step toward is forgiving. A small error occasionally swaps two similar
+  candidates, and the search still arrives.
+- Deciding the final ranking is not forgiving. Once two real neighbors are closer to each other
+  than the rounding error, the codes can't order them, and searching longer won't fix it.
 
-So proxima splits the roles:
+So proxima uses int8 for the first job and float32 for the second. Walk on the codes, then
+recompute the final shortlist exactly.
 
 ```mermaid
 flowchart LR
@@ -256,28 +243,27 @@ flowchart LR
     E --> W["walk the graph on int8 codes<br/>(4x fewer bytes/hop, vpmaddwd)"]
     W --> P["candidate pool<br/>(ef nodes)"]
     P --> R["re-rank pool with exact<br/>float32 distances"]
-    R --> K["top-k — distances exact"]
+    R --> K["top-k, distances exact"]
 ```
 
-The re-rank costs only `ef` extra float distances (~100) per query — trivial next to the
-thousands of traversal distances it just made 4× cheaper.
+The re-rank is only about `ef` extra float distances per query (~100), which is nothing next to
+the thousands of traversal distances it just made cheaper.
 
-**The proof this split matters** is in the benchmark: FAISS's `IndexHNSWSQ` uses the *same* 8-bit
-codes but ranks results by quantized distances (it also decodes each code back to floats to
-compute distances — paying conversion cost without the integer-math win). Its recall **flatlines
-at 0.902** — more ef does nothing, the errors are baked in. proxima-sq8 walks on the same-sized
-codes but judges in float32: it reaches **0.9996, the identical ceiling as full-float indexes**,
-while being the fastest index on the chart.
+You can see this matters in the benchmark. FAISS's `IndexHNSWSQ` uses the same 8-bit codes but
+ranks straight from them, and it decodes each code back to float to do it, so it pays the
+conversion cost without getting the integer-math win. Its recall stops at 0.902 and more searching
+doesn't help. proxima walks on the same-size codes but ranks in float, and reaches 0.9996, the
+same as the full-float indexes, while being the fastest index on the chart.
 
-*Honest caveat:* at very small ef (≈10), the pool is too small for the re-rank to repair, so the
-float path wins below ~0.9 recall. The fast lane is built for the high-recall regime — which is
-where production systems run.
+One caveat: at very small ef the shortlist is too short for the re-rank to fix much, so the plain
+float path wins under about 0.9 recall. The int8 path is built for the high-recall range, which is
+where you usually run in production.
 
-### 3.3 Attack 2 — `reorder()`: put graph neighbors next to each other in memory
+### reorder(): put neighbors next to each other
 
-Vectors are stored in insertion order, which is random with respect to the graph. After the index
-is built, proxima can **renumber every node in breadth-first order from the entry point**, so
-nodes that get visited together sit next to each other in memory:
+Vectors are stored in the order they were added, which is random relative to the graph. Once the
+index is built, proxima can renumber the nodes in breadth-first order from the entry point, so
+nodes that get visited together end up next to each other in memory.
 
 ```
 before (insertion order):              after reorder() (BFS order):
@@ -289,57 +275,52 @@ before (insertion order):              after reorder() (BFS order):
                                                prefetcher can keep up
 ```
 
-It's a **pure permutation** — the graph and the answers are bit-for-bit identical (the test suite
-asserts this) — queries just stop missing cache as often. One call: `index.reorder()`.
+It's just a relabeling, so the graph and the answers don't change (the test suite checks this).
+Queries miss cache less often. It's one call: `index.reorder()`.
 
-Together: reorder cuts *misses per hop*, SQ8 cuts *bytes per miss*. That compounding is why the
-orange curve sits on top of the benchmark chart.
+The two add up. reorder cuts how often you miss, int8 cuts how much each miss costs. That's why
+the orange curve sits on top of the chart.
 
 ---
 
-## Part 4: Reading the benchmark
+## Part 4: reading the benchmark
 
 ![recall vs QPS](../bench/results/recall_qps.png)
 
-- **Axes:** x = recall@10 (accuracy), y = queries/second on one CPU core, log scale.
-  **Up and to the right is better.**
-- **Each line** is one index; **each dot** is one ef value (10 → 640, left to right). Raising ef
-  slides you along the line: more accuracy, less speed.
-- **How to compare fairly:** pick a recall target (say 0.99) and read vertically — whichever
-  line is highest serves that accuracy cheapest. Comparing at equal recall ("iso-recall") is the
-  only fair comparison; quoting QPS alone is meaningless because any index can be fast at low
-  accuracy.
-- **What to see:** `proxima-sq8` (orange) is highest at every recall above ~0.95 — about 1.65×
-  proxima's own float path, 1.8× hnswlib, 2.4× FAISS HNSWFlat at ≈0.999. `faiss-sq8` (purple)
-  shows the missing-re-rank failure: its line bends into a **vertical wall at 0.902** — spending
-  more time gains zero accuracy, because quantized ranking has a hard ceiling.
-- Same data, same parameters (M=16, efC=200), all builds and queries single-threaded, ground
-  truth by exact brute force. Reproduce: `python bench/bench.py`.
+- The x-axis is recall@10 (accuracy), the y-axis is queries per second on one core, log scale. Up
+  and to the right is better.
+- Each line is one index. Each dot is one ef value, 10 on the left to 640 on the right. Turning ef
+  up moves you right along the line: more accuracy, less speed.
+- To compare fairly, pick a recall (say 0.99) and read straight up. Whichever line is highest does
+  that accuracy for the least cost. Comparing at the same recall is the only fair way, because raw
+  QPS means nothing on its own; anything is fast at low accuracy.
+- proxima-sq8 (orange) is on top everywhere above ~0.95 recall, about 1.8× hnswlib and 2.5× FAISS
+  HNSWFlat at 0.999. faiss-sq8 (purple) is the one that bends into a vertical wall at 0.902: more
+  time, no more accuracy, because it ranks from the codes.
+- Same data and settings for everyone, single-threaded, exact ground truth. Reproduce with
+  `python bench/bench.py`.
 
 ---
 
-## Part 5: Tour of the code
+## Part 5: the code
 
 | file | what's in it |
 |---|---|
-| [`include/proxima/hnsw.hpp`](../include/proxima/hnsw.hpp) | the index: insert, layer lottery, greedy descent, beam search (templated so float32 and int8 share one implementation), Algorithm-4 selection, `reorder()`, SQ8 search, save/load |
-| [`include/proxima/distance.hpp`](../include/proxima/distance.hpp) | float32 L2 / dot-product kernels, AVX2+FMA with scalar fallback |
-| [`include/proxima/quant.hpp`](../include/proxima/quant.hpp) | SQ8 encoder + integer-domain L2/dot kernels (`vpmaddwd`) |
-| [`bindings/pymodule.cpp`](../bindings/pymodule.cpp) | pybind11 layer: numpy in/out, GIL released, threaded batch queries |
-| [`tests/`](../tests) | pytest suite (recall vs brute force, exactness, reorder invariance) + native C++ smoke test |
-| [`bench/bench.py`](../bench/bench.py) | the 5-way benchmark harness |
+| [`include/proxima/hnsw.hpp`](../include/proxima/hnsw.hpp) | the index: insert, random layers, greedy descent, beam search (templated so float32 and int8 share one implementation), the selection heuristic, `reorder()`, int8 search, save/load |
+| [`include/proxima/distance.hpp`](../include/proxima/distance.hpp) | float32 L2 and dot-product kernels, AVX2+FMA with a scalar fallback |
+| [`include/proxima/quant.hpp`](../include/proxima/quant.hpp) | the int8 encoder and integer L2/dot kernels (`vpmaddwd`) |
+| [`bindings/pymodule.cpp`](../bindings/pymodule.cpp) | the pybind11 layer: numpy in and out, GIL released, threaded batch queries |
+| [`tests/`](../tests) | pytest suite (recall vs brute force, exactness, reorder invariance) plus a native C++ smoke test |
+| [`bench/bench.py`](../bench/bench.py) | the benchmark harness |
 
-Design details worth knowing (they come up in interviews):
+A few details worth knowing if you read the source:
 
-- **Flat adjacency for layer 0** — all neighbor lists live in one contiguous array with fixed
-  stride (`[count, id…]` cells), not per-node heap allocations: one pointer add to find any
-  node's neighbors, predictable access for the prefetcher.
-- **Epoch-tagged visited set** — beam search must remember visited nodes; clearing a 100K-entry
-  array per query would cost more than the search. Instead each entry stores the epoch number of
-  its last visit and a query just increments the epoch: O(1) reset. A mutex-guarded pool hands
-  each concurrent query its own buffer.
-- **Two accumulators in every SIMD kernel** — consecutive FMAs into one register serialize on its
-  latency (~4 cycles); alternating between two independent accumulators lets the CPU overlap them.
+- Layer 0's links live in one flat array with a fixed stride, not per-node allocations, so finding
+  a node's neighbors is a single offset and the access pattern is predictable.
+- The visited set uses an epoch number instead of clearing an array each query. To reset it, you
+  bump the number. A small pool hands each concurrent query its own buffer.
+- Every SIMD kernel uses two accumulators, because piling FMAs into one register makes each wait on
+  the last; alternating between two lets the CPU overlap them.
 
 ## Glossary
 
@@ -347,22 +328,21 @@ Design details worth knowing (they come up in interviews):
 |---|---|
 | vector / embedding | list of floats representing an item's meaning; near = similar |
 | k-NN | the k nearest vectors to a query |
-| ANN | approximate k-NN: almost always right, vastly faster |
-| recall@k | fraction of the true k nearest actually returned |
+| ANN | approximate k-NN: almost always right, much faster |
+| recall@k | fraction of the true k nearest you actually returned |
 | QPS | queries per second |
-| iso-recall | comparing speeds at equal recall — the only fair comparison |
-| HNSW | Hierarchical Navigable Small World — layered graph ANN algorithm |
+| HNSW | Hierarchical Navigable Small World, the layered-graph ANN algorithm |
 | M / ef_construction / ef | links per node / build beam width / query beam width |
 | beam search | greedy search widened to the best-ef frontier |
-| SQ8 | scalar quantization to 8-bit integers (4 bytes → 1 byte per dimension) |
-| re-rank | recomputing the candidate pool's distances exactly before answering |
-| `vpmaddwd` | AVX2 instruction: 16 int16 multiplies + pairwise adds, in one go |
-| recall ceiling | best recall an index can reach regardless of ef |
+| SQ8 | scalar quantization to 8-bit integers (4 bytes down to 1 per dimension) |
+| re-rank | recomputing the shortlist's distances exactly before answering |
+| `vpmaddwd` | AVX2 instruction: 16 int16 multiplies and pairwise adds in one go |
+| recall ceiling | the best recall an index can reach no matter how high you push ef |
 
 ## Further reading
 
 - Malkov & Yashunin, *Efficient and robust approximate nearest neighbor search using
-  Hierarchical Navigable Small World graphs*, TPAMI 2018 — [arXiv:1603.09320](https://arxiv.org/abs/1603.09320)
-- [hnswlib](https://github.com/nmslib/hnswlib) — the reference implementation
-- [FAISS wiki](https://github.com/facebookresearch/faiss/wiki) — the broader ANN design space (IVF, PQ, GPU)
-- [ann-benchmarks.com](https://ann-benchmarks.com) — standardized ANN comparisons
+  Hierarchical Navigable Small World graphs*, TPAMI 2018, [arXiv:1603.09320](https://arxiv.org/abs/1603.09320)
+- [hnswlib](https://github.com/nmslib/hnswlib), the reference implementation
+- [FAISS wiki](https://github.com/facebookresearch/faiss/wiki) for the wider ANN design space (IVF, PQ, GPU)
+- [ann-benchmarks.com](https://ann-benchmarks.com) for standardized comparisons
