@@ -1,0 +1,11 @@
+build/
+dist/
+*.egg-info/
+__pycache__/
+*.pyc
+*.obj
+*.exe
+*.bin
+.pytest_cache/
+bench/results_smoke/
+smoke_index.bin
