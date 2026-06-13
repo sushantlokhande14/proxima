@@ -1,4 +1,4 @@
-// hnswlite — Hierarchical Navigable Small World index.
+// proxima — Hierarchical Navigable Small World index.
 // Implementation of Malkov & Yashunin, "Efficient and robust approximate
 // nearest neighbor search using Hierarchical Navigable Small World graphs"
 // (TPAMI 2018). Single-writer; concurrent reads are safe once writes stop.
@@ -22,7 +22,7 @@
 #include <utility>
 #include <vector>
 
-namespace hnswlite {
+namespace proxima {
 
 enum class Space : std::uint8_t { L2 = 0, IP = 1, Cosine = 2 };
 
@@ -311,7 +311,7 @@ public:
     void save(const std::string& path) const {
         std::ofstream f(path, std::ios::binary);
         if (!f) throw std::runtime_error("cannot open file for writing: " + path);
-        const char magic[8] = {'H','N','S','W','L','I','T','E'};
+        const char magic[8] = {'P','R','O','X','I','M','A','1'};
         f.write(magic, 8);
         write_pod<std::uint32_t>(f, 1);                       // format version
         write_pod<std::uint8_t>(f, static_cast<std::uint8_t>(space_));
@@ -340,8 +340,8 @@ public:
         if (!f) throw std::runtime_error("cannot open file for reading: " + path);
         char magic[8];
         f.read(magic, 8);
-        if (std::memcmp(magic, "HNSWLITE", 8) != 0)
-            throw std::runtime_error("not an hnswlite index: " + path);
+        if (std::memcmp(magic, "PROXIMA1", 8) != 0)
+            throw std::runtime_error("not an proxima index: " + path);
         if (read_pod<std::uint32_t>(f) != 1)
             throw std::runtime_error("unsupported index format version");
         const auto space = static_cast<Space>(read_pod<std::uint8_t>(f));
@@ -584,4 +584,4 @@ private:
     mutable detail::VisitedPool visited_pool_;
 };
 
-} // namespace hnswlite
+} // namespace proxima

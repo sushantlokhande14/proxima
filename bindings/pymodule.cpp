@@ -1,7 +1,7 @@
-// hnswlite — pybind11 bindings.
+// proxima — pybind11 bindings.
 // numpy in/out, GIL released during builds and searches, optional
 // multi-threaded batch queries (reads are safe once writes stop).
-#include <hnswlite/hnsw.hpp>
+#include <proxima/hnsw.hpp>
 
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
@@ -19,17 +19,17 @@ using larray = py::array_t<std::int64_t, py::array::c_style | py::array::forceca
 
 namespace {
 
-hnswlite::Space parse_space(const std::string& s) {
-    if (s == "l2") return hnswlite::Space::L2;
-    if (s == "ip") return hnswlite::Space::IP;
-    if (s == "cosine") return hnswlite::Space::Cosine;
+proxima::Space parse_space(const std::string& s) {
+    if (s == "l2") return proxima::Space::L2;
+    if (s == "ip") return proxima::Space::IP;
+    if (s == "cosine") return proxima::Space::Cosine;
     throw py::value_error("space must be 'l2', 'ip' or 'cosine', got '" + s + "'");
 }
 
-const char* space_name(hnswlite::Space s) {
+const char* space_name(proxima::Space s) {
     switch (s) {
-        case hnswlite::Space::L2: return "l2";
-        case hnswlite::Space::IP: return "ip";
+        case proxima::Space::L2: return "l2";
+        case proxima::Space::IP: return "ip";
         default: return "cosine";
     }
 }
@@ -57,7 +57,7 @@ public:
             std::uint64_t seed)
         : idx_(parse_space(space), dim, max_elements, M, ef_construction, seed) {}
 
-    explicit PyIndex(hnswlite::Index&& idx) : idx_(std::move(idx)) {}
+    explicit PyIndex(proxima::Index&& idx) : idx_(std::move(idx)) {}
 
     void add(const farray& vectors, py::object labels_obj) {
         auto [data, n] = check_2d(vectors, idx_.dim(), "vectors");
@@ -156,18 +156,18 @@ public:
         idx_.reorder();
     }
 
-    const hnswlite::Index& raw() const { return idx_; }
+    const proxima::Index& raw() const { return idx_; }
 
     std::size_t ef_ = 50; // default search beam width
 
 private:
-    hnswlite::Index idx_;
+    proxima::Index idx_;
 };
 
 } // namespace
 
 PYBIND11_MODULE(_core, m) {
-    m.doc() = "hnswlite: HNSW approximate nearest neighbor search, from scratch in C++";
+    m.doc() = "proxima: HNSW approximate nearest neighbor search, from scratch in C++";
 
     py::class_<PyIndex>(m, "Index")
         .def(py::init<std::size_t, const std::string&, std::size_t, std::size_t,
@@ -203,15 +203,15 @@ PYBIND11_MODULE(_core, m) {
         .def_property_readonly("max_level",
                                [](const PyIndex& s) { return s.raw().max_level(); })
         .def("__repr__", [](const PyIndex& s) {
-            return "<hnswlite.Index space=" + std::string(space_name(s.raw().space())) +
+            return "<proxima.Index space=" + std::string(space_name(s.raw().space())) +
                    " dim=" + std::to_string(s.raw().dim()) +
                    " size=" + std::to_string(s.raw().size()) +
                    " M=" + std::to_string(s.raw().M()) + ">";
         });
 
     m.def("load",
-          [](const std::string& path) { return PyIndex(hnswlite::Index::load(path)); },
+          [](const std::string& path) { return PyIndex(proxima::Index::load(path)); },
           py::arg("path"), "Load an index saved with Index.save().");
-    m.def("simd_enabled", &hnswlite::simd_enabled,
+    m.def("simd_enabled", &proxima::simd_enabled,
           "True if the module was compiled with AVX2+FMA kernels.");
 }

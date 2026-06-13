@@ -1,4 +1,4 @@
-// hnswlite — SQ8 scalar quantization for bandwidth-first graph traversal.
+// proxima — SQ8 scalar quantization for bandwidth-first graph traversal.
 //
 // Vectors are encoded to int8 with one global symmetric scale
 // (code = round(x / s), s = max|x| / 127). Distances during traversal are
@@ -18,7 +18,7 @@
 #include <immintrin.h>
 #endif
 
-namespace hnswlite {
+namespace proxima {
 
 // Squared L2 between two int8 code vectors, exact in the integer domain.
 // Safe for dim up to ~16M (max per-pair term 254^2, int32 accumulators).
@@ -148,4 +148,4 @@ inline void sq8_encode_query(const float* q, std::size_t dim, float scale,
     }
 }
 
-} // namespace hnswlite
+} // namespace proxima

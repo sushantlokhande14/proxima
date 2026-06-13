@@ -1,11 +1,11 @@
-# hnswlite
+# proxima
 
 **A bandwidth-first HNSW: approximate nearest-neighbor search from scratch in modern C++17 — integer-domain graph traversal with exact float re-ranking, and cache-aware graph layout.**
 
 Most ANN libraries treat HNSW search as a compute problem. At realistic scale it isn't — it's a
 **memory bandwidth** problem. Every hop in the graph drags an entire float32 vector (512 bytes at
 d=128) through the cache hierarchy to compute one distance, and the access pattern is a random
-walk. hnswlite is an HNSW implementation built around that observation, and it attacks
+walk. proxima is an HNSW implementation built around that observation, and it attacks
 bytes-per-hop on two independent axes:
 
 1. **SQ8 fast lane — traverse in int8, answer in float32.** The graph walk runs entirely on
@@ -14,7 +14,7 @@ bytes-per-hop on two independent axes:
    candidate pool is then re-ranked with exact float32 distances, so **returned distances are
    exact** and recall stays at float level. FAISS's `IndexHNSWSQ` also stores int8 codes — but it
    decodes them back to float for every distance and returns quantized rankings, which caps its
-   recall permanently (see the benchmark: it plateaus while hnswlite-sq8 keeps climbing to 1.0).
+   recall permanently (see the benchmark: it plateaus while proxima-sq8 keeps climbing to 1.0).
 2. **Cache-aware relabeling (`index.reorder()`).** After build, nodes are renumbered in BFS order
    from the entry point, so vectors that are traversed together sit together in memory. It's a
    pure permutation — results are bit-identical — queries just miss cache less.
@@ -25,17 +25,21 @@ benchmarked honestly against [hnswlib](https://github.com/nmslib/hnswlib) and
 [FAISS](https://github.com/facebookresearch/faiss) on the same data, same parameters,
 single-threaded.
 
-```python
-import numpy as np, hnswlite
+> **New to vector search?** [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md) explains everything
+> from zero — what embeddings are, how HNSW works, what proxima adds, and how to read the
+> benchmark — with diagrams.
 
-index = hnswlite.Index(dim=128, space="l2", M=16, ef_construction=200)
+```python
+import numpy as np, proxima
+
+index = proxima.Index(dim=128, space="l2", M=16, ef_construction=200)
 index.add(np.random.rand(100_000, 128).astype(np.float32))
 index.reorder()                                  # cache-aware layout, results unchanged
 
 labels, distances = index.search(queries, k=10, ef=80, mode="sq8")
 # int8 traversal + exact float32 re-rank: distances are exact
 
-index.save("vectors.idx"); index = hnswlite.load("vectors.idx")
+index.save("vectors.idx"); index = proxima.load("vectors.idx")
 ```
 
 ## Benchmarks
@@ -50,23 +54,23 @@ Windows 11. Reproduce with `python bench/bench.py`.
 
 | index | build (s) | ef=20 | ef=80 | ef=160 | ef=640 | recall ceiling |
 |---|---|---|---|---|---|---|
-| **hnswlite-sq8** (reorder + int8 traversal + exact re-rank) | **11.5** | 0.834 / **39,021** | 0.993 / **17,593** | 0.999 / **11,859** | 1.000 / **5,322** | **0.9996** |
-| hnswlite (float32) | 11.4 | 0.850 / 25,266 | 0.993 / 10,642 | 0.999 / 7,114 | 1.000 / 3,367 | 0.9996 |
-| hnswlib | 14.0 | 0.849 / 20,863 | 0.991 / 9,362 | 0.998 / 6,549 | 1.000 / 3,332 | 0.9996 |
-| FAISS HNSWFlat | 17.0 | 0.856 / 18,508 | 0.992 / 7,459 | 0.999 / 4,830 | 1.000 / 1,566 | 0.9996 |
-| FAISS HNSWSQ (int8, no re-rank) | 37.1 | 0.796 / 8,325 | 0.899 / 4,145 | 0.902 / 3,302 | 0.902 / 1,223 | **0.9017** |
+| **proxima-sq8** (reorder + int8 traversal + exact re-rank) | **11.5** | 0.834 / **40,402** | 0.993 / **18,090** | 0.999 / **12,049** | 1.000 / **5,621** | **0.9996** |
+| proxima (float32) | 11.5 | 0.850 / 24,966 | 0.993 / 10,343 | 0.999 / 7,221 | 1.000 / 3,475 | 0.9996 |
+| hnswlib | 13.9 | 0.849 / 20,265 | 0.991 / 8,741 | 0.998 / 6,684 | 1.000 / 3,663 | 0.9996 |
+| FAISS HNSWFlat | 16.7 | 0.856 / 19,185 | 0.992 / 7,444 | 0.999 / 4,823 | 1.000 / 1,633 | 0.9996 |
+| FAISS HNSWSQ (int8, no re-rank) | 36.1 | 0.796 / 9,383 | 0.899 / 4,381 | 0.902 / 3,156 | 0.902 / 1,335 | **0.9017** |
 
 cell = recall@10 / queries-per-second · full sweep in [bench/results/results.md](bench/results/results.md)
 
 **What the numbers say:**
 
 - **At every recall target above 0.95, the SQ8 fast lane is the fastest index on the board** —
-  1.65× hnswlite's own float path, 1.8× hnswlib, and 2.4× FAISS HNSWFlat at ≈0.999 recall.
+  1.67× proxima's own float path, 1.8× hnswlib, and 2.5× FAISS HNSWFlat at ≈0.999 recall.
   The gap is the bandwidth thesis made visible: at 100K×128d the float vectors (51 MB) spill the
   24 MB L3, the int8 codes (12.8 MB) mostly don't.
 - **The re-rank is what separates "quantized index" from "quantized traversal."** FAISS HNSWSQ
   uses the same 8 bits per dimension but ranks by decoded distances: its recall flatlines at
-  0.9017 and no ef budget recovers it. hnswlite-sq8 walks on the same-sized codes but answers in
+  0.9017 and no ef budget recovers it. proxima-sq8 walks on the same-sized codes but answers in
   float32 — same 0.9996 ceiling as the float indexes, with exact returned distances.
 - **Where float still wins (honesty corner):** below ~0.9 recall (ef≈10) the sq8 pool is too small
   for the re-rank to repair quantization noise — take the float path there. These are also numbers
@@ -111,7 +115,7 @@ python bench/bench.py             # recall/QPS sweep vs hnswlib + FAISS (pip ins
 Native tests without Python:
 
 ```bash
-cmake -B build -DHNSWLITE_BUILD_TESTS=ON -DHNSWLITE_BUILD_PYTHON=OFF
+cmake -B build -DPROXIMA_BUILD_TESTS=ON -DPROXIMA_BUILD_PYTHON=OFF
 cmake --build build --config Release && ctest --test-dir build -C Release
 ```
 

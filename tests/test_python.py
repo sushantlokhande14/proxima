@@ -1,10 +1,10 @@
-"""hnswlite Python binding tests: recall vs numpy brute force, all spaces,
+"""proxima Python binding tests: recall vs numpy brute force, all spaces,
 save/load, input validation, threaded-search consistency."""
 
 import numpy as np
 import pytest
 
-import hnswlite
+import proxima
 
 RNG = np.random.default_rng(42)
 
@@ -37,7 +37,7 @@ def recall(found, truth):
 def l2_setup():
     data = clustered(5000, 32)
     queries = clustered(100, 32, seed=7)
-    idx = hnswlite.Index(dim=32, space="l2", M=16, ef_construction=200, seed=42)
+    idx = proxima.Index(dim=32, space="l2", M=16, ef_construction=200, seed=42)
     idx.add(data)
     return idx, data, queries
 
@@ -50,7 +50,7 @@ def test_recall_against_brute_force(space):
         # keep IP well-behaved: unit-norm data so larger dot = closer
         data = data / np.linalg.norm(data, axis=1, keepdims=True)
         queries = queries / np.linalg.norm(queries, axis=1, keepdims=True)
-    idx = hnswlite.Index(dim=24, space=space, M=16, ef_construction=200, seed=1)
+    idx = proxima.Index(dim=24, space=space, M=16, ef_construction=200, seed=1)
     idx.add(data)
     labels, _ = idx.search(queries, k=10, ef=120)
     truth = brute_force_knn(data, queries, 10, space)
@@ -67,14 +67,14 @@ def test_self_query_exact(l2_setup):
 def test_custom_labels():
     data = clustered(500, 16)
     labels_in = np.arange(500, dtype=np.int64) * 7 + 3
-    idx = hnswlite.Index(dim=16)
+    idx = proxima.Index(dim=16)
     idx.add(data, labels_in)
     found, _ = idx.search(data[:20], k=1, ef=50)
     assert (found[:, 0] == labels_in[:20]).all()
 
 
 def test_distances_sorted_and_padding():
-    idx = hnswlite.Index(dim=8)
+    idx = proxima.Index(dim=8)
     idx.add(clustered(5, 8))
     labels, dists = idx.search(clustered(3, 8, seed=1), k=10)
     assert labels.shape == (3, 10) and dists.shape == (3, 10)
@@ -88,7 +88,7 @@ def test_save_load_roundtrip(tmp_path, l2_setup):
     idx, _, queries = l2_setup
     path = str(tmp_path / "index.bin")
     idx.save(path)
-    idx2 = hnswlite.load(path)
+    idx2 = proxima.load(path)
     assert len(idx2) == len(idx)
     assert (idx2.space, idx2.dim, idx2.M) == (idx.space, idx.dim, idx.M)
     l1, d1 = idx.search(queries, k=10, ef=100)
@@ -106,7 +106,7 @@ def test_threaded_search_matches_single(l2_setup):
 
 
 def test_single_vector_inputs():
-    idx = hnswlite.Index(dim=12)
+    idx = proxima.Index(dim=12)
     idx.add(RNG.random(12, dtype=np.float32))           # 1-D add
     idx.add(RNG.random((10, 12), dtype=np.float32))
     labels, dists = idx.search(RNG.random(12, dtype=np.float32), k=3)
@@ -114,20 +114,20 @@ def test_single_vector_inputs():
 
 
 def test_input_validation():
-    idx = hnswlite.Index(dim=16)
+    idx = proxima.Index(dim=16)
     with pytest.raises(ValueError):
         idx.add(np.zeros((5, 8), dtype=np.float32))     # wrong dim
     idx.add(np.zeros((5, 16), dtype=np.float32))
     with pytest.raises(ValueError):
         idx.add(np.zeros((5, 16), dtype=np.float32), np.arange(3))  # label len
     with pytest.raises(ValueError):
-        hnswlite.Index(dim=16, space="bogus")
+        proxima.Index(dim=16, space="bogus")
     with pytest.raises(ValueError):
-        hnswlite.Index(dim=0)
+        proxima.Index(dim=0)
 
 
 def test_empty_index_search():
-    idx = hnswlite.Index(dim=4)
+    idx = proxima.Index(dim=4)
     labels, dists = idx.search(np.zeros((2, 4), dtype=np.float32), k=3)
     assert (labels == -1).all() and np.isinf(dists).all()
 
@@ -148,7 +148,7 @@ def test_sq8_distances_are_exact(l2_setup):
 
 
 def test_sq8_codes_rebuilt_after_add():
-    idx = hnswlite.Index(dim=16)
+    idx = proxima.Index(dim=16)
     idx.add(clustered(200, 16))
     idx.search(clustered(5, 16, seed=1), k=3, mode="sq8")
     idx.add(clustered(50, 16, seed=2))          # codes now stale
@@ -167,7 +167,7 @@ def test_sq8_threaded_matches_single(l2_setup):
 def test_reorder_preserves_results():
     data = clustered(3000, 24)
     queries = clustered(50, 24, seed=7)
-    idx = hnswlite.Index(dim=24, M=16, ef_construction=200, seed=1)
+    idx = proxima.Index(dim=24, M=16, ef_construction=200, seed=1)
     idx.add(data)
     l1, d1 = idx.search(queries, k=10, ef=100)
     idx.reorder()
@@ -181,13 +181,13 @@ def test_reorder_preserves_results():
 
 def test_reorder_then_save_load(tmp_path):
     data = clustered(1000, 16)
-    idx = hnswlite.Index(dim=16)
+    idx = proxima.Index(dim=16)
     idx.add(data)
     idx.reorder()
     l1, d1 = idx.search(data[:20], k=5, ef=80)
     path = str(tmp_path / "reordered.bin")
     idx.save(path)
-    idx2 = hnswlite.load(path)
+    idx2 = proxima.load(path)
     l2_, d2 = idx2.search(data[:20], k=5, ef=80)
     np.testing.assert_array_equal(l1, l2_)
     np.testing.assert_array_equal(d1, d2)
@@ -200,7 +200,7 @@ def test_invalid_mode(l2_setup):
 
 
 def test_ef_property_default():
-    idx = hnswlite.Index(dim=8)
+    idx = proxima.Index(dim=8)
     idx.add(clustered(100, 8))
     idx.ef = 64
     labels, _ = idx.search(clustered(5, 8, seed=3), k=5)  # uses idx.ef

@@ -1,6 +1,6 @@
 // Native smoke test: recall vs brute force on random clustered data,
 // plus save/load round-trip. Exits non-zero on failure.
-#include <hnswlite/hnsw.hpp>
+#include <proxima/hnsw.hpp>
 
 #include <cstdio>
 #include <random>
@@ -34,14 +34,14 @@ Dataset make_clustered(std::size_t n, std::size_t dim, unsigned seed) {
 std::vector<std::uint64_t> brute_knn(const Dataset& ds, const float* q, std::size_t k) {
     std::vector<std::pair<float, std::uint64_t>> all(ds.n);
     for (std::size_t i = 0; i < ds.n; ++i)
-        all[i] = {hnswlite::l2_sq(q, &ds.data[i * ds.dim], ds.dim), i};
+        all[i] = {proxima::l2_sq(q, &ds.data[i * ds.dim], ds.dim), i};
     std::partial_sort(all.begin(), all.begin() + k, all.end());
     std::vector<std::uint64_t> ids(k);
     for (std::size_t i = 0; i < k; ++i) ids[i] = all[i].second;
     return ids;
 }
 
-double recall_at_k(const hnswlite::Index& idx, const Dataset& ds,
+double recall_at_k(const proxima::Index& idx, const Dataset& ds,
                    const std::vector<float>& queries, std::size_t nq,
                    std::size_t k, std::size_t ef) {
     std::size_t hits = 0;
@@ -60,12 +60,12 @@ double recall_at_k(const hnswlite::Index& idx, const Dataset& ds,
 
 int main() {
     constexpr std::size_t N = 5000, DIM = 32, NQ = 50, K = 10;
-    std::printf("simd: %s\n", hnswlite::simd_enabled() ? "AVX2" : "scalar");
+    std::printf("simd: %s\n", proxima::simd_enabled() ? "AVX2" : "scalar");
 
     auto ds = make_clustered(N, DIM, 42);
     auto qs = make_clustered(NQ, DIM, 7);
 
-    hnswlite::Index idx(hnswlite::Space::L2, DIM, N, /*M=*/16, /*efc=*/200);
+    proxima::Index idx(proxima::Space::L2, DIM, N, /*M=*/16, /*efc=*/200);
     for (std::size_t i = 0; i < N; ++i) idx.add(&ds.data[i * DIM], i);
     std::printf("built: %zu vectors, max level %d\n", idx.size(), idx.max_level());
 
@@ -90,7 +90,7 @@ int main() {
 
     // Save/load round-trip must return identical results.
     idx.save("smoke_index.bin");
-    auto idx2 = hnswlite::Index::load("smoke_index.bin");
+    auto idx2 = proxima::Index::load("smoke_index.bin");
     for (std::size_t qi = 0; qi < NQ; ++qi) {
         auto a = idx.search(&qs.data[qi * DIM], K, 100);
         auto b = idx2.search(&qs.data[qi * DIM], K, 100);
@@ -125,7 +125,7 @@ int main() {
         auto f = idx.search(&qs.data[0], K, 100);
         auto s = idx.search_sq8(&qs.data[0], K, 100);
         for (const auto& [d, label] : s) {
-            const float exact = hnswlite::l2_sq(&qs.data[0],
+            const float exact = proxima::l2_sq(&qs.data[0],
                                                 &ds.data[label * DIM], DIM);
             if (std::abs(d - exact) > 1e-3f) {
                 std::printf("FAIL: sq8 distance not exact after re-rank\n");

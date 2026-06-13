@@ -3,7 +3,7 @@ requires = ["scikit-build-core>=0.10", "pybind11>=2.12"]
 build-backend = "scikit_build_core.build"
 
 [project]
-name = "hnswlite"
+name = "proxima"
 version = "0.1.0"
 description = "HNSW approximate nearest neighbor search, implemented from scratch in modern C++"
 readme = "README.md"
@@ -18,6 +18,6 @@ test = ["pytest"]
 bench = ["matplotlib", "hnswlib", "faiss-cpu"]
 
 [tool.scikit-build]
-wheel.packages = ["python/hnswlite"]
-cmake.args = ["-DHNSWLITE_BUILD_TESTS=OFF"]
+wheel.packages = ["python/proxima"]
+cmake.args = ["-DPROXIMA_BUILD_TESTS=OFF"]
 build-dir = "build/{wheel_tag}"

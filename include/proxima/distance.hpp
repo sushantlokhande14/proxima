@@ -1,4 +1,4 @@
-// hnswlite — distance kernels.
+// proxima — distance kernels.
 // AVX2+FMA paths compiled when the translation unit is built with
 // /arch:AVX2 (MSVC) or -mavx2 -mfma (GCC/Clang); scalar fallback otherwise.
 #pragma once
@@ -10,7 +10,7 @@
 #include <immintrin.h>
 #endif
 
-namespace hnswlite {
+namespace proxima {
 
 #if defined(__AVX2__)
 
@@ -98,4 +98,4 @@ inline bool simd_enabled() {
 #endif
 }
 
-} // namespace hnswlite
+} // namespace proxima

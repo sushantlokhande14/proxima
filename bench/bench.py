@@ -1,4 +1,4 @@
-"""Recall/QPS benchmark: hnswlite vs hnswlib vs FAISS (HNSWFlat).
+"""Recall/QPS benchmark: proxima vs hnswlib vs FAISS (HNSWFlat).
 
 Everything runs single-threaded (build and search) for a fair comparison.
 Usage:
@@ -38,13 +38,13 @@ def recall(found, truth):
     return hits / truth.size
 
 
-class HnswliteRunner:
-    name = "hnswlite"
+class ProximaRunner:
+    name = "proxima"
 
     def build(self, data, M, efc):
-        import hnswlite
+        import proxima
 
-        self.idx = hnswlite.Index(
+        self.idx = proxima.Index(
             dim=data.shape[1], space="l2", M=M, ef_construction=efc,
             max_elements=len(data), seed=42,
         )
@@ -55,10 +55,10 @@ class HnswliteRunner:
         return labels
 
 
-class HnswliteSQ8Runner(HnswliteRunner):
+class ProximaSQ8Runner(ProximaRunner):
     """The full fast lane: BFS cache reordering + int8 traversal + exact re-rank."""
 
-    name = "hnswlite-sq8"
+    name = "proxima-sq8"
 
     def build(self, data, M, efc):
         super().build(data, M, efc)
@@ -123,7 +123,7 @@ class FaissSQ8Runner:
         return labels
 
 
-RUNNERS = {r.name: r for r in (HnswliteRunner, HnswliteSQ8Runner, HnswlibRunner,
+RUNNERS = {r.name: r for r in (ProximaRunner, ProximaSQ8Runner, HnswlibRunner,
                                FaissRunner, FaissSQ8Runner)}
 
 
@@ -136,7 +136,7 @@ def main():
     ap.add_argument("--M", type=int, default=16)
     ap.add_argument("--efc", type=int, default=200)
     ap.add_argument("--efs", default="10,20,40,80,160,320,640")
-    ap.add_argument("--libs", default="hnswlite,hnswlite-sq8,hnswlib,faiss,faiss-sq8")
+    ap.add_argument("--libs", default="proxima,proxima-sq8,hnswlib,faiss,faiss-sq8")
     ap.add_argument("--out", default=str(Path(__file__).parent / "results"))
     args = ap.parse_args()
 
