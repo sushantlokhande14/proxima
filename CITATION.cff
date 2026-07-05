@@ -1,0 +1,37 @@
+cff-version: 1.2.0
+message: "If you use proxima in your work, please cite it as below."
+title: proxima
+abstract: >-
+  A from-scratch C++17 HNSW vector search engine with an int8 (SQ8)
+  graph-traversal fast lane and exact float32 re-ranking, plus a
+  cache-locality node reordering pass. NumPy-friendly Python bindings
+  via pybind11.
+type: software
+authors:
+  - given-names: Sushant
+    family-names: Lokhande
+    alias: sushantlokhande14
+repository-code: "https://github.com/sushantlokhande14/proxima"
+url: "https://github.com/sushantlokhande14/proxima"
+license: MIT
+keywords:
+  - vector-search
+  - approximate-nearest-neighbor
+  - hnsw
+  - simd
+  - avx2
+  - quantization
+  - cpp
+references:
+  - type: article
+    title: >-
+      Efficient and Robust Approximate Nearest Neighbor Search Using
+      Hierarchical Navigable Small World Graphs
+    authors:
+      - given-names: Yu. A.
+        family-names: Malkov
+      - given-names: D. A.
+        family-names: Yashunin
+    journal: "IEEE Transactions on Pattern Analysis and Machine Intelligence"
+    year: 2018
+    doi: 10.1109/TPAMI.2018.2889473
